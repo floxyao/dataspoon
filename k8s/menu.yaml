@@ -1,0 +1,28 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: menu-api
+  namespace: dataspoon
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: menu-api }
+  template:
+    metadata:
+      labels: { app: menu-api }
+    spec:
+      containers:
+        - name: menu-api
+          image: dataspoon-menu:v1
+          ports: [{ containerPort: 8000 }]
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8000 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: menu-api
+  namespace: dataspoon
+spec:
+  selector: { app: menu-api }
+  ports: [{ port: 80, targetPort: 8000 }]
