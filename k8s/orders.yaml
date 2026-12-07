@@ -1,0 +1,38 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-api
+  namespace: dataspoon
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: orders-api }
+  template:
+    metadata:
+      labels: { app: orders-api }
+    spec:
+      containers:
+        - name: orders-api
+          image: dataspoon-orders:v1
+          ports: [{ containerPort: 8000 }]
+          env:
+            - { name: DB_HOST, value: postgres }
+            - { name: DB_NAME, value: dataspoon }
+            - { name: DB_USER, value: dataspoon }
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: postgres-secret, key: password }
+            - { name: MENU_URL, value: "http://menu-api/menu" }
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8000 }
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8000 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders-api
+  namespace: dataspoon
+spec:
+  selector: { app: orders-api }
+  ports: [{ port: 80, targetPort: 8000 }]
