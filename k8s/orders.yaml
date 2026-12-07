@@ -13,7 +13,7 @@ spec:
     spec:
       containers:
         - name: orders-api
-          image: dataspoon-orders:v1
+          image: dataspoon-orders:v3
           ports: [{ containerPort: 8000 }]
           env:
             - { name: DB_HOST, value: postgres }
@@ -23,6 +23,7 @@ spec:
               valueFrom:
                 secretKeyRef: { name: postgres-secret, key: password }
             - { name: MENU_URL, value: "http://menu-api/menu" }
+            - { name: REDIS_HOST, value: redis }
           readinessProbe:
             httpGet: { path: /healthz, port: 8000 }
           livenessProbe:

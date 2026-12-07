@@ -1,0 +1,26 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stats-worker
+  namespace: dataspoon
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: stats-worker }
+  template:
+    metadata:
+      labels: { app: stats-worker }
+    spec:
+      containers:
+        - name: stats-worker
+          image: dataspoon-stats:v1
+          env:
+            - { name: DB_HOST, value: postgres }
+            - { name: DB_NAME, value: dataspoon }
+            - { name: DB_USER, value: dataspoon }
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: postgres-secret, key: password }
+            - { name: MENU_URL, value: "http://menu-api/menu" }
+            - { name: REDIS_HOST, value: redis }
+            - { name: RESTAURANT_TZ, value: America/Los_Angeles }

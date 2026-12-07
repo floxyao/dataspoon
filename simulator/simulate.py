@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""DataSpoon order simulator: fake customers with patterns built in.
+
+Planted patterns (the answer key):
+  1. Chicken parm is the best seller, especially on weekends.
+  2. Tacos sell about twice as much on Tuesdays.
+  3. About 70% of taco tickets also include a margarita.
+  4. Nobody orders the beet salad.
+  5. Friday 7-8pm is the busiest hour of the week.
+"""
+import argparse
+import json
+import random
+import time
+import urllib.request
+import uuid
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("America/Los_Angeles")  # the restaurant's local time
+CHICKEN_PARM, TACOS, BEET_SALAD, TOMATO_SOUP, MARGARITA = 1, 2, 3, 4, 5
+
+
+def dish_weights(day):
+    w = {CHICKEN_PARM: 3.0, TACOS: 2.0, TOMATO_SOUP: 1.0, MARGARITA: 0.8, BEET_SALAD: 0.0}
+    if day.weekday() == 1:   # Tuesday
+        w[TACOS] *= 2
+    if day.weekday() >= 5:   # Saturday, Sunday
+        w[CHICKEN_PARM] *= 1.6
+    return w
+
+
+def tickets_this_hour(day, hour):
+    if hour in (11, 12, 13):          # lunch
+        base = 6
+    elif hour in (17, 18, 19, 20):    # dinner
+        base = 9
+    elif 11 <= hour <= 21:            # quieter open hours
+        base = 3
+    else:                             # closed
+        return 0
+    if day.weekday() == 4 and hour == 19:   # Friday 7-8pm rush
+        base *= 2.5
+    return max(0, round(random.gauss(base, base * 0.25)))
+
+
+def make_ticket(day):
+    dishes, weights = zip(*dish_weights(day).items())
+    items = {}
+    for dish in random.choices(dishes, weights, k=random.choice([1, 1, 2, 2, 3])):
+        items[dish] = items.get(dish, 0) + 1
+    if TACOS in items:  # the taco + margarita combo, 70% of the time
+        items.pop(MARGARITA, None)
+        if random.random() < 0.7:
+            items[MARGARITA] = items[TACOS]
+    return items
+
+
+def post_order(url, dish_id, quantity, ticket_id, when):
+    body = json.dumps({
+        "dish_id": dish_id,
+        "quantity": quantity,
+        "ticket_id": ticket_id,
+        "ordered_at": when.isoformat() if when else None,
+    }).encode()
+    req = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        resp.read()
+
+
+def backfill(url, days):
+    today = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    sent = 0
+    for days_back in range(days, 0, -1):
+        day = today - timedelta(days=days_back)
+        for hour in range(24):
+            for _ in range(tickets_this_hour(day, hour)):
+                when = day + timedelta(hours=hour, minutes=random.randint(0, 59))
+                ticket = str(uuid.uuid4())
+                for dish, qty in make_ticket(day).items():
+                    post_order(url, dish, qty, ticket, when)
+                    sent += 1
+        print(f"{day:%a %b %d}: done ({sent} orders so far)")
+    print(f"Backfill complete: {sent} orders over {days} days.")
+
+
+def live(url, per_minute):
+    print(f"Sending about {per_minute} tickets a minute. Press Control+C to stop.")
+    while True:
+        now = datetime.now(TZ)
+        ticket = str(uuid.uuid4())
+        items = make_ticket(now)
+        for dish, qty in items.items():
+            post_order(url, dish, qty, ticket, None)
+        print(f"{now:%H:%M:%S}  ticket {ticket[:8]}  {items}")
+        time.sleep(random.expovariate(per_minute / 60))
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description="DataSpoon order simulator")
+    p.add_argument("--url", default="http://localhost:8081/orders")
+    p.add_argument("--days", type=int, default=14, help="days of history to backfill")
+    p.add_argument("--live", action="store_true", help="send orders in real time")
+    p.add_argument("--per-minute", type=float, default=20)
+    p.add_argument("--seed", type=int, help="same seed = same fake data")
+    args = p.parse_args()
+    if args.seed is not None:
+        random.seed(args.seed)
+    if args.live:
+        live(args.url, args.per_minute)
+    else:
+        backfill(args.url, args.days)
