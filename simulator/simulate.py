@@ -30,7 +30,8 @@ def dish_weights(day):
     return w
 
 
-def tickets_this_hour(day, hour):
+def base_tickets(day, hour):
+    """Average tickets in this hour. 0 means the restaurant is closed."""
     if hour in (11, 12, 13):          # lunch
         base = 6
     elif hour in (17, 18, 19, 20):    # dinner
@@ -41,6 +42,13 @@ def tickets_this_hour(day, hour):
         return 0
     if day.weekday() == 4 and hour == 19:   # Friday 7-8pm rush
         base *= 2.5
+    return base
+
+
+def tickets_this_hour(day, hour):
+    base = base_tickets(day, hour)
+    if base == 0:
+        return 0
     return max(0, round(random.gauss(base, base * 0.25)))
 
 
@@ -86,16 +94,21 @@ def backfill(url, days):
     print(f"Backfill complete: {sent} orders over {days} days.")
 
 
-def live(url, per_minute):
-    print(f"Sending about {per_minute} tickets a minute. Press Control+C to stop.")
+def live(url, speed):
+    print(f"Live mode at {speed}x normal traffic. Press Control+C to stop.")
     while True:
         now = datetime.now(TZ)
+        per_hour = base_tickets(now, now.hour) * speed
+        if per_hour == 0:
+            print(f"{now:%H:%M}  restaurant closed, checking again in a minute")
+            time.sleep(60)
+            continue
         ticket = str(uuid.uuid4())
         items = make_ticket(now)
         for dish, qty in items.items():
             post_order(url, dish, qty, ticket, None)
         print(f"{now:%H:%M:%S}  ticket {ticket[:8]}  {items}")
-        time.sleep(random.expovariate(per_minute / 60))
+        time.sleep(random.expovariate(per_hour / 3600))
 
 
 if __name__ == "__main__":
@@ -103,12 +116,13 @@ if __name__ == "__main__":
     p.add_argument("--url", default="http://localhost:8081/orders")
     p.add_argument("--days", type=int, default=14, help="days of history to backfill")
     p.add_argument("--live", action="store_true", help="send orders in real time")
-    p.add_argument("--per-minute", type=float, default=20)
+    p.add_argument("--speed", type=float, default=1,
+                   help="live mode traffic multiplier (1 = normal, 10 = 10x busier)")
     p.add_argument("--seed", type=int, help="same seed = same fake data")
     args = p.parse_args()
     if args.seed is not None:
         random.seed(args.seed)
     if args.live:
-        live(args.url, args.per_minute)
+        live(args.url, args.speed)
     else:
         backfill(args.url, args.days)
