@@ -2,6 +2,7 @@
 
 Picks up "new order" notes from Redis and keeps daily stats tables in
 Postgres up to date: sales per dish, busy hours, and dishes ordered together.
+Safe to run as several copies: each day is recounted by one worker at a time.
 """
 import json
 import os
@@ -24,7 +25,9 @@ DB = dict(
     password=os.environ["DB_PASSWORD"],
 )
 REDIS = redis.Redis(host=os.environ.get("REDIS_HOST", "redis"), port=6379,
-                    decode_responses=True)
+                    decode_responses=True,
+                    socket_connect_timeout=5,   # give up connecting after 5s
+                    socket_timeout=15)          # wait longer than brpop's 5s wait
 
 
 def connect():
@@ -75,6 +78,10 @@ def rebuild_day(day, names):
     p = {"day": day, "tz": TZ_NAME}
     local = "(created_at AT TIME ZONE %(tz)s)"
     with connect() as conn:  # one transaction: commits at the end
+        # "Being updated" sign for this day. If another worker holds it,
+        # wait here. It is released automatically when this transaction ends.
+        conn.execute("SELECT pg_advisory_xact_lock(%s)", (int(day.strftime("%Y%m%d")),))
+
         for table in ("dish_daily_stats", "hourly_stats", "combo_daily_stats"):
             conn.execute(f"DELETE FROM {table} WHERE day = %(day)s", p)
 
@@ -123,6 +130,8 @@ def main():
             if first is None:
                 continue
             notes = [first[1]] + (REDIS.rpop(QUEUE, 500) or [])  # grab a batch
+        except redis.TimeoutError:
+            continue  # no notes arrived during the wait: normal when it's quiet
         except redis.RedisError as e:
             print(f"Redis problem, retrying: {e}", flush=True)
             time.sleep(3)
