@@ -4,7 +4,7 @@
 
 It's built as a set of small services on Kubernetes, designed to stay fast during a dinner rush by moving slow work onto a queue and scaling background workers independently.
 
-> **Status:** core platform working (steps 1–4). Autoscaling under load is in progress. See the [roadmap](#roadmap).
+> **Status:** core platform working (steps 1–4). Stats workers can now run in parallel safely; autoscaling under load is in progress. See the [roadmap](#roadmap).
 
 ---
 
@@ -43,7 +43,7 @@ flowchart LR
 |---|---|---|---|
 | `menu-api` | Deployment + NodePort Service | 2 | `localhost:8080` |
 | `orders-api` | Deployment + ClusterIP Service | 2 | via port-forward |
-| `stats-worker` | Deployment (no Service) | 1 (autoscaling planned) | no |
+| `stats-worker` | Deployment (no Service) | 1, safe to scale out (autoscaling in progress) | no |
 | Redis | Deployment + ClusterIP Service | 1 | no |
 | Postgres | StatefulSet + 1Gi PersistentVolumeClaim | 1 | no |
 
@@ -120,8 +120,8 @@ kubectl create secret generic postgres-secret -n dataspoon \
 #    (tags must match the image: lines in k8s/*.yaml)
 docker build -t dataspoon-menu:v1 ./menu
 docker build -t dataspoon-orders:v3 ./orders
-docker build -t dataspoon-stats:v2 ./stats
-kind load docker-image dataspoon-menu:v1 dataspoon-orders:v3 dataspoon-stats:v2 --name dataspoon
+docker build -t dataspoon-stats:v4 ./stats
+kind load docker-image dataspoon-menu:v1 dataspoon-orders:v3 dataspoon-stats:v4 --name dataspoon
 
 # 4. Deploy everything
 kubectl apply -f k8s/
@@ -169,7 +169,10 @@ dataspoon/
 - [x] **Step 2:** `orders-api` + Postgres (Secret, StatefulSet, persistent volume)
 - [x] **Step 3:** Order simulator with planted patterns (backfill and live modes)
 - [x] **Step 4:** Redis queue + stats worker (batched, idempotent recounts)
-- [ ] **Step 5:** Dinner rush: advisory locks, metrics-server, Horizontal Pod Autoscaling, load test
+- [ ] **Step 5:** Dinner rush
+  - [x] Advisory locks so stats workers can run in parallel (verified with two workers sharing the queue)
+  - [ ] Resource limits, metrics-server, HPA for the API and KEDA queue-based scaling for workers
+  - [ ] Load test: simulated dinner rush, workers scaling up and back down
 - [ ] **Step 6:** Terraform + LocalStack: S3 bucket for nightly reports
 - [ ] **Step 7:** Nightly AI analyst: Kubernetes CronJob + local LLM (Ollama), reports to S3
 - [ ] **Step 8:** CI/CD with GitHub Actions: build, test, image and secret scanning, deploy

@@ -4,7 +4,6 @@ metadata:
   name: stats-worker
   namespace: dataspoon
 spec:
-  replicas: 1
   selector:
     matchLabels: { app: stats-worker }
   template:
@@ -24,3 +23,6 @@ spec:
             - { name: MENU_URL, value: "http://menu-api/menu" }
             - { name: REDIS_HOST, value: redis }
             - { name: RESTAURANT_TZ, value: America/Los_Angeles }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
