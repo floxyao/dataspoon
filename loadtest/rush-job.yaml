@@ -1,0 +1,19 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dinner-rush
+  namespace: dataspoon
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: rush
+          image: dataspoon-simulator:v1
+          args: ["--rush", "--url", "http://orders-api/orders",
+                 "--customers", "20", "--minutes", "3"]
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { cpu: "1", memory: 256Mi }

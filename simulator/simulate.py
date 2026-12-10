@@ -7,10 +7,16 @@ Planted patterns (the answer key):
   3. About 70% of taco tickets also include a margarita.
   4. Nobody orders the beet salad.
   5. Friday 7-8pm is the busiest hour of the week.
+
+Modes:
+  backfill (default)  weeks of past orders, fast
+  --live              real-time orders following restaurant hours
+  --rush              dinner rush load test: many customers at once
 """
 import argparse
 import json
 import random
+import threading
 import time
 import urllib.request
 import uuid
@@ -111,6 +117,41 @@ def live(url, speed):
         time.sleep(random.expovariate(per_hour / 3600))
 
 
+def rush(url, customers, minutes):
+    print(f"Dinner rush: {customers} customers ordering nonstop for {minutes} minute(s).",
+          flush=True)
+    deadline = time.time() + minutes * 60
+    counts = {"orders": 0, "errors": 0}
+    lock = threading.Lock()
+
+    def customer():
+        while time.time() < deadline:
+            ticket = str(uuid.uuid4())
+            for dish, qty in make_ticket(datetime.now(TZ)).items():
+                try:
+                    post_order(url, dish, qty, ticket, None)
+                    with lock:
+                        counts["orders"] += 1
+                except Exception:
+                    with lock:
+                        counts["errors"] += 1
+                    time.sleep(0.5)  # back off briefly if the API struggles
+
+    threads = [threading.Thread(target=customer, daemon=True) for _ in range(customers)]
+    for t in threads:
+        t.start()
+    start, last = time.time(), 0
+    while any(t.is_alive() for t in threads):
+        time.sleep(10)
+        with lock:
+            total, errors = counts["orders"], counts["errors"]
+        print(f"{int(time.time() - start):>4}s  orders sent: {total}  "
+              f"(~{(total - last) * 6}/min)  errors: {errors}", flush=True)
+        last = total
+    print(f"Rush complete: {counts['orders']} orders in {minutes} minute(s), "
+          f"{counts['errors']} errors.", flush=True)
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description="DataSpoon order simulator")
     p.add_argument("--url", default="http://localhost:8081/orders")
@@ -118,11 +159,17 @@ if __name__ == "__main__":
     p.add_argument("--live", action="store_true", help="send orders in real time")
     p.add_argument("--speed", type=float, default=1,
                    help="live mode traffic multiplier (1 = normal, 10 = 10x busier)")
+    p.add_argument("--rush", action="store_true", help="dinner rush load test")
+    p.add_argument("--customers", type=int, default=20,
+                   help="rush mode: customers ordering at the same time")
+    p.add_argument("--minutes", type=float, default=3, help="rush mode: how long")
     p.add_argument("--seed", type=int, help="same seed = same fake data")
     args = p.parse_args()
     if args.seed is not None:
         random.seed(args.seed)
-    if args.live:
+    if args.rush:
+        rush(args.url, args.customers, args.minutes)
+    elif args.live:
         live(args.url, args.speed)
     else:
         backfill(args.url, args.days)

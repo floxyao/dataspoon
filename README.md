@@ -4,7 +4,7 @@
 
 It's built as a set of small services on Kubernetes, designed to stay fast during a dinner rush by moving slow work onto a queue and scaling background workers independently.
 
-> **Status:** core platform working (steps 1–4). Autoscaling is configured: the API scales on CPU and the stats workers on queue depth. The dinner-rush load test is next. See the [roadmap](#roadmap).
+> **Status:** core platform and autoscaling working (steps 1–5). A simulated dinner rush pushed **51,587 orders in 3 minutes (~20,000/min) with 0 errors**, autoscaling the API from 2 to 6 pods, with stats still exact. See the [load test](#load-test-the-dinner-rush) and the [roadmap](#roadmap).
 
 ---
 
@@ -93,6 +93,40 @@ Language models are bad at counting thousands of rows and good at explaining a s
 
 ---
 
+## Load test: the dinner rush
+
+A rush mode in the simulator sends orders from many customers at once. It runs as a **Kubernetes Job inside the cluster** (`loadtest/rush-job.yaml`), calling the `orders-api` Service by name. A `kubectl port-forward` from a laptop pins all traffic to a single pod, so pods added by the autoscaler would sit idle. Going through the Service spreads the load across every pod, like real traffic.
+
+**Setup:** 20 simulated customers ordering nonstop for 3 minutes, on a single-node kind cluster on a laptop.
+
+| Result | |
+|---|---|
+| Orders processed | **51,587 in 3 minutes**, sustained ~20,000/min (~340/s) |
+| Errors | **0** |
+| `orders-api` (HPA, CPU) | scaled **2 → 6 pods**, its configured maximum |
+| `stats-worker` (KEDA, queue depth) | scaled **1 → 2 workers** when the queue passed 50 notes, then drained it to 0 |
+| Pod restarts | **0** |
+| Stats accuracy after the rush | items ordered today **61,705** = items counted in stats **61,705** |
+| Scale-down | back to the minimums after the ~5-minute stabilization window |
+
+**What it showed:**
+- **The bottleneck was the API, not the workers.** `orders-api` hit its CPU ceiling, while batched recounts (up to 500 notes each) let a second worker clear the queue. Each order opens a fresh Postgres connection, so the next improvement is **connection pooling**, then revisiting the API's CPU limits and maximum replicas.
+- **Parallel workers stayed correct.** Advisory locks and idempotent recounts kept the stats exactly equal to the orders, even with two workers recounting the same day under load.
+
+**Run it:**
+
+```bash
+docker build -t dataspoon-simulator:v1 ./simulator
+kind load docker-image dataspoon-simulator:v1 --name dataspoon
+kubectl apply -f loadtest/rush-job.yaml
+kubectl logs -n dataspoon job/dinner-rush -f
+kubectl get hpa -n dataspoon -w
+```
+
+Delete the Job (`kubectl delete job dinner-rush -n dataspoon`) before running it again.
+
+---
+
 ## Tech stack
 
 | Area | Tools |
@@ -172,7 +206,8 @@ dataspoon/
 ├── menu/              # menu-api: serves the menu
 ├── orders/            # orders-api: validates, saves and queues orders
 ├── stats/             # stats-worker: turns queued notes into daily stats
-├── simulator/         # fake customers with planted patterns
+├── simulator/         # fake customers with planted patterns (backfill, live and rush modes)
+├── loadtest/          # the dinner-rush Kubernetes Job (kept out of k8s/ on purpose)
 ├── k8s/               # Kubernetes manifests for every component, plus autoscaling.yaml
 └── kind-config.yaml   # local cluster with the localhost:8080 port mapping
 ```
@@ -185,10 +220,11 @@ dataspoon/
 - [x] **Step 2:** `orders-api` + Postgres (Secret, StatefulSet, persistent volume)
 - [x] **Step 3:** Order simulator with planted patterns (backfill and live modes)
 - [x] **Step 4:** Redis queue + stats worker (batched, idempotent recounts)
-- [ ] **Step 5:** Dinner rush
+- [x] **Step 5:** Dinner rush
   - [x] Advisory locks so stats workers can run in parallel (verified with two workers sharing the queue)
   - [x] Resource requests and limits, metrics-server, HPA (CPU) for the API and KEDA (queue depth) for workers
-  - [ ] Load test: simulated dinner rush, workers scaling up and back down
+  - [x] Load test: 51,587 orders in 3 minutes, 0 errors, API scaled 2 → 6 pods, stats exact
+- [ ] **Next:** connection pooling for the API, and a live dashboard (visualizer) for the rush
 - [ ] **Step 6:** Terraform + LocalStack: S3 bucket for nightly reports
 - [ ] **Step 7:** Nightly AI analyst: Kubernetes CronJob + local LLM (Ollama), reports to S3
 - [ ] **Step 8:** CI/CD with GitHub Actions: build, test, image and secret scanning, deploy
