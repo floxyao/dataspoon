@@ -4,7 +4,7 @@
 
 It's built as a set of small services on Kubernetes, designed to stay fast during a dinner rush by moving slow work onto a queue and scaling background workers independently.
 
-> **Status:** core platform working (steps 1–4). Stats workers can now run in parallel safely; autoscaling under load is in progress. See the [roadmap](#roadmap).
+> **Status:** core platform working (steps 1–4). Autoscaling is configured: the API scales on CPU and the stats workers on queue depth. The dinner-rush load test is next. See the [roadmap](#roadmap).
 
 ---
 
@@ -42,8 +42,8 @@ flowchart LR
 | Component | Kubernetes object | Replicas | Exposed |
 |---|---|---|---|
 | `menu-api` | Deployment + NodePort Service | 2 | `localhost:8080` |
-| `orders-api` | Deployment + ClusterIP Service | 2 | via port-forward |
-| `stats-worker` | Deployment (no Service) | 1, safe to scale out (autoscaling in progress) | no |
+| `orders-api` | Deployment + ClusterIP Service | 2–6, autoscaled on CPU (HPA) | via port-forward |
+| `stats-worker` | Deployment (no Service) | 1–5, autoscaled on queue depth (KEDA) | no |
 | Redis | Deployment + ClusterIP Service | 1 | no |
 | Postgres | StatefulSet + 1Gi PersistentVolumeClaim | 1 | no |
 
@@ -62,6 +62,9 @@ The worker recounts a whole day from scratch rather than adding to a counter. Pr
 
 **Advisory locks so workers can scale safely.**
 With several workers, two could recount the same day at once and collide (a race condition). Each recount first takes a Postgres advisory lock keyed by the date (`pg_advisory_xact_lock(20261208)`), so recounts of the same day happen one after another while different days still run in parallel.
+
+**Two autoscaling signals: CPU for the API, queue depth for the workers.**
+The orders API does CPU work per request, so a Horizontal Pod Autoscaler keeps 2–6 pods at about 60% of their requested CPU. The stats worker spends most of its time waiting on Postgres, so its CPU stays low even when thousands of notes are waiting. KEDA scales it on the Redis queue length instead (about 50 waiting notes per worker, 1–5 workers). Every pod declares CPU and memory requests and limits, which the HPA needs and which stop one runaway pod from starving the others. The Deployments leave `replicas` unset, so applying a manifest never fights the autoscalers.
 
 **StatefulSet and persistent storage for the database.**
 API pods are interchangeable and disposable. The database needs a stable identity (`postgres-0`) and a disk that survives restarts.
@@ -97,14 +100,15 @@ Language models are bad at counting thousands of rows and good at explaining a s
 | Services | Python 3.12, FastAPI, Uvicorn |
 | Data | PostgreSQL 17, Redis 7 |
 | Platform | Kubernetes (kind), Docker |
-| Tooling | kubectl, k9s |
-| Planned | Horizontal Pod Autoscaler, Terraform, LocalStack (S3), Ollama, GitHub Actions |
+| Scaling | Horizontal Pod Autoscaler, metrics-server, KEDA |
+| Tooling | kubectl, k9s, Helm |
+| Planned | Terraform, LocalStack (S3), Ollama, GitHub Actions |
 
 ---
 
 ## Run it locally
 
-**Prerequisites:** Docker, [kind](https://kind.sigs.k8s.io/), kubectl and Python 3.9+. Everything runs on your machine, so there are no cloud costs.
+**Prerequisites:** Docker, [kind](https://kind.sigs.k8s.io/), kubectl, [Helm](https://helm.sh/) and Python 3.9+. Everything runs on your machine, so there are no cloud costs.
 
 ```bash
 # 1. Create the cluster (maps localhost:8080 into the cluster)
@@ -112,20 +116,32 @@ kind create cluster --name dataspoon --config kind-config.yaml
 kubectl wait --for=condition=Ready node --all --timeout=120s
 kubectl create namespace dataspoon
 
-# 2. Create the database password as a Kubernetes Secret (never stored in the repo)
+# 2. Install the autoscaling add-ons
+#    metrics-server: CPU and memory readings for the HPA
+#    (--kubelet-insecure-tls is only for kind's self-signed node certificates; never use it on a real cluster)
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+kubectl patch deployment metrics-server -n kube-system --type=json \
+  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+#    KEDA: queue-based autoscaling for the stats worker
+helm repo add kedacore https://kedacore.github.io/charts
+helm repo update
+helm install keda kedacore/keda --namespace keda --create-namespace
+
+# 3. Create the database password as a Kubernetes Secret (never stored in the repo)
 kubectl create secret generic postgres-secret -n dataspoon \
   --from-literal=password="$(openssl rand -hex 16)"
 
-# 3. Build the images and load them into the cluster
+# 4. Build the images and load them into the cluster
 #    (tags must match the image: lines in k8s/*.yaml)
 docker build -t dataspoon-menu:v1 ./menu
 docker build -t dataspoon-orders:v3 ./orders
 docker build -t dataspoon-stats:v4 ./stats
 kind load docker-image dataspoon-menu:v1 dataspoon-orders:v3 dataspoon-stats:v4 --name dataspoon
 
-# 4. Deploy everything
+# 5. Deploy everything (KEDA must be running first, for k8s/autoscaling.yaml)
 kubectl apply -f k8s/
 kubectl get pods -n dataspoon -w        # wait until all pods are Running, then Control + C
+kubectl get hpa -n dataspoon            # both autoscalers should show real TARGETS within a minute
 ```
 
 **Try it:**
@@ -157,7 +173,7 @@ dataspoon/
 ├── orders/            # orders-api: validates, saves and queues orders
 ├── stats/             # stats-worker: turns queued notes into daily stats
 ├── simulator/         # fake customers with planted patterns
-├── k8s/               # Kubernetes manifests for every component
+├── k8s/               # Kubernetes manifests for every component, plus autoscaling.yaml
 └── kind-config.yaml   # local cluster with the localhost:8080 port mapping
 ```
 
@@ -171,12 +187,12 @@ dataspoon/
 - [x] **Step 4:** Redis queue + stats worker (batched, idempotent recounts)
 - [ ] **Step 5:** Dinner rush
   - [x] Advisory locks so stats workers can run in parallel (verified with two workers sharing the queue)
-  - [ ] Resource limits, metrics-server, HPA for the API and KEDA queue-based scaling for workers
+  - [x] Resource requests and limits, metrics-server, HPA (CPU) for the API and KEDA (queue depth) for workers
   - [ ] Load test: simulated dinner rush, workers scaling up and back down
 - [ ] **Step 6:** Terraform + LocalStack: S3 bucket for nightly reports
 - [ ] **Step 7:** Nightly AI analyst: Kubernetes CronJob + local LLM (Ollama), reports to S3
 - [ ] **Step 8:** CI/CD with GitHub Actions: build, test, image and secret scanning, deploy
-- [ ] **Later:** a single Ingress or Gateway entry point, customer-review data, hardening (non-root containers, resource limits, network policies)
+- [ ] **Later:** a single Ingress or Gateway entry point, customer-review data, hardening (non-root containers, pinned dependencies, network policies)
 
 ---
 
