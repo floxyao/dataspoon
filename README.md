@@ -4,7 +4,7 @@
 
 It's built as a set of small services on Kubernetes, designed to stay fast during a dinner rush by moving slow work onto a queue and scaling background workers independently.
 
-> **Status:** core platform and autoscaling working (steps 1–5). A simulated dinner rush pushed **51,587 orders in 3 minutes (~20,000/min) with 0 errors**, autoscaling the API from 2 to 6 pods, with stats still exact. See the [load test](#load-test-the-dinner-rush) and the [roadmap](#roadmap).
+> **Status:** core platform, autoscaling and monitoring working. Load tests with Prometheus and Grafana traced the bottleneck to Postgres connection overhead; adding connection pooling raised throughput **about 4x, from 50,117 to 202,573 orders in 3 minutes, with 0 errors**. See the [load test](#load-test-the-dinner-rush) and the [roadmap](#roadmap).
 
 ---
 
@@ -18,9 +18,9 @@ flowchart LR
   end
   subgraph k8s[kind cluster · namespace dataspoon]
     menu[menu-api<br/>2 pods · NodePort]
-    orders[orders-api<br/>2 pods]
+    orders[orders-api<br/>2–6 pods · pooled DB connections]
     redis[(Redis<br/>queue)]
-    worker[stats-worker]
+    worker[stats-worker<br/>1–5 pods]
     pg[(Postgres<br/>StatefulSet + PVC)]
   end
   browser -->|localhost:8080| menu
@@ -31,6 +31,12 @@ flowchart LR
   redis -->|batches| worker
   worker -->|daily stats| pg
   worker -->|dish names| menu
+  subgraph mon[namespace monitoring]
+    prom[(Prometheus)]
+    graf[Grafana]
+  end
+  prom -.->|scrapes pod and cluster metrics| k8s
+  graf --> prom
 ```
 
 **What happens when an order comes in:**
@@ -66,6 +72,9 @@ With several workers, two could recount the same day at once and collide (a race
 **Two autoscaling signals: CPU for the API, queue depth for the workers.**
 The orders API does CPU work per request, so a Horizontal Pod Autoscaler keeps 2–6 pods at about 60% of their requested CPU. The stats worker spends most of its time waiting on Postgres, so its CPU stays low even when thousands of notes are waiting. KEDA scales it on the Redis queue length instead (about 50 waiting notes per worker, 1–5 workers). Every pod declares CPU and memory requests and limits, which the HPA needs and which stop one runaway pod from starving the others. The Deployments leave `replicas` unset, so applying a manifest never fights the autoscalers.
 
+**Connection pooling between the API and Postgres.**
+Each `orders-api` pod keeps a small pool of open database connections (`psycopg_pool`, 2–10 per pod) and reuses them, instead of opening a new connection for every order. Opening a Postgres connection means starting a new server process and authenticating, which dominated the database's work under load. The pool size is capped so that 6 pods × 10 connections, plus the workers, stays well under Postgres's default limit of 100.
+
 **StatefulSet and persistent storage for the database.**
 API pods are interchangeable and disposable. The database needs a stable identity (`postgres-0`) and a disk that survives restarts.
 
@@ -97,11 +106,13 @@ Language models are bad at counting thousands of rows and good at explaining a s
 
 A rush mode in the simulator sends orders from many customers at once. It runs as a **Kubernetes Job inside the cluster** (`loadtest/rush-job.yaml`), calling the `orders-api` Service by name. A `kubectl port-forward` from a laptop pins all traffic to a single pod, so pods added by the autoscaler would sit idle. Going through the Service spreads the load across every pod, like real traffic.
 
-**Setup:** 20 simulated customers ordering nonstop for 3 minutes, on a single-node kind cluster on a laptop.
+**Setup:** 20 simulated customers ordering nonstop for 3 minutes, on a single-node kind cluster on a laptop. Prometheus and Grafana record CPU per pod throughout.
+
+### Round 1: autoscaling
 
 | Result | |
 |---|---|
-| Orders processed | **51,587 in 3 minutes**, sustained ~20,000/min (~340/s) |
+| Orders processed | **51,587 in 3 minutes**, sustained ~17,000–20,000/min |
 | Errors | **0** |
 | `orders-api` (HPA, CPU) | scaled **2 → 6 pods**, its configured maximum |
 | `stats-worker` (KEDA, queue depth) | scaled **1 → 2 workers** when the queue passed 50 notes, then drained it to 0 |
@@ -109,21 +120,39 @@ A rush mode in the simulator sends orders from many customers at once. It runs a
 | Stats accuracy after the rush | items ordered today **61,705** = items counted in stats **61,705** |
 | Scale-down | back to the minimums after the ~5-minute stabilization window |
 
+Both autoscalers worked, and the stats stayed exact with two workers recounting the same day under load (advisory locks plus idempotent recounts).
+
+### Round 2: finding and fixing the bottleneck
+
+The HPA maxing out at 6 pods suggested the API was the limit. **Grafana showed otherwise:** each `orders-api` pod used only about 0.13–0.2 cores (over the HPA's 60% target only because each pod *requests* just 0.1 core), while **`postgres-0` used about 1.3 cores, more than everything else combined.** The likely cause was that every order opened a brand-new database connection, and Postgres starts a process and authenticates for each one.
+
+The fix was **connection pooling** in `orders-api` (v4). To compare fairly, each run started from identical data (reset, then the same seeded backfill), so the only difference was the code:
+
+| | v3: new connection per order | v4: pooled connections |
+|---|---|---|
+| Orders in 3 minutes | 50,117 (~16,700/min) | **202,573 (~67,500/min)** |
+| Errors | 0 | 0 |
+| Postgres CPU near the peak | ~1.2–1.3 cores | ~1.2 cores |
+| Peak database connections | churning, opened and closed per order | **67**, capped by the pools |
+| Stats workers (KEDA) | 1 → 2 | 1 → **5** (maximum) |
+
 **What it showed:**
-- **The bottleneck was the API, not the workers.** `orders-api` hit its CPU ceiling, while batched recounts (up to 500 notes each) let a second worker clear the queue. Each order opens a fresh Postgres connection, so the next improvement is **connection pooling**, then revisiting the API's CPU limits and maximum replicas.
-- **Parallel workers stayed correct.** Advisory locks and idempotent recounts kept the stats exactly equal to the orders, even with two workers recounting the same day under load.
+- **About 4x the throughput at the same database CPU.** The rush is closed-loop: each customer sends the next order as soon as the last is answered. So making orders cheaper didn't lower Postgres's CPU line; it let 4x more orders through at the same level. Measured per order, Postgres now does about **75% less work**.
+- **The bottleneck moved.** With connection overhead gone, KEDA scaled the stats workers to their maximum, and full-day recounts are now the main load on Postgres. The next step there is incremental stats instead of recounting the whole day.
+- **Measure before fixing.** The first guess (API CPU) was wrong; per-pod metrics in Grafana pointed at the database.
 
 **Run it:**
 
 ```bash
 docker build -t dataspoon-simulator:v1 ./simulator
 kind load docker-image dataspoon-simulator:v1 --name dataspoon
+kubectl delete job dinner-rush -n dataspoon --ignore-not-found
 kubectl apply -f loadtest/rush-job.yaml
 kubectl logs -n dataspoon job/dinner-rush -f
 kubectl get hpa -n dataspoon -w
 ```
 
-Delete the Job (`kubectl delete job dinner-rush -n dataspoon`) before running it again.
+A Job runs once, so the old one is deleted first. For fair before-and-after comparisons, reset the data and rerun the same seeded backfill before each rush, because every rush adds its orders to today and makes the next day-recount heavier.
 
 ---
 
@@ -132,9 +161,10 @@ Delete the Job (`kubectl delete job dinner-rush -n dataspoon`) before running it
 | Area | Tools |
 |---|---|
 | Services | Python 3.12, FastAPI, Uvicorn |
-| Data | PostgreSQL 17, Redis 7 |
+| Data | PostgreSQL 17 (psycopg 3 with connection pooling), Redis 7 |
 | Platform | Kubernetes (kind), Docker |
 | Scaling | Horizontal Pod Autoscaler, metrics-server, KEDA |
+| Monitoring | Prometheus, Grafana (kube-prometheus-stack) |
 | Tooling | kubectl, k9s, Helm |
 | Planned | Terraform, LocalStack (S3), Ollama, GitHub Actions |
 
@@ -160,6 +190,10 @@ kubectl patch deployment metrics-server -n kube-system --type=json \
 helm repo add kedacore https://kedacore.github.io/charts
 helm repo update
 helm install keda kedacore/keda --namespace keda --create-namespace
+#    Optional: Prometheus and Grafana, with a random admin password kept in a Secret
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm install monitoring prometheus-community/kube-prometheus-stack -n monitoring \
+  --create-namespace --set grafana.adminPassword="$(openssl rand -hex 16)"
 
 # 3. Create the database password as a Kubernetes Secret (never stored in the repo)
 kubectl create secret generic postgres-secret -n dataspoon \
@@ -168,9 +202,9 @@ kubectl create secret generic postgres-secret -n dataspoon \
 # 4. Build the images and load them into the cluster
 #    (tags must match the image: lines in k8s/*.yaml)
 docker build -t dataspoon-menu:v1 ./menu
-docker build -t dataspoon-orders:v3 ./orders
+docker build -t dataspoon-orders:v4 ./orders
 docker build -t dataspoon-stats:v4 ./stats
-kind load docker-image dataspoon-menu:v1 dataspoon-orders:v3 dataspoon-stats:v4 --name dataspoon
+kind load docker-image dataspoon-menu:v1 dataspoon-orders:v4 dataspoon-stats:v4 --name dataspoon
 
 # 5. Deploy everything (KEDA must be running first, for k8s/autoscaling.yaml)
 kubectl apply -f k8s/
@@ -195,6 +229,15 @@ kubectl exec -n dataspoon postgres-0 -- psql -U dataspoon -c \
   "SELECT dish_name, SUM(sold) AS sold FROM dish_daily_stats GROUP BY dish_name ORDER BY sold DESC;"
 ```
 
+**Watch it in Grafana** (if installed):
+
+```bash
+kubectl get secret -n monitoring monitoring-grafana -o jsonpath='{.data.admin-password}' | base64 -d; echo
+kubectl port-forward -n monitoring svc/monitoring-grafana 3000:80
+```
+
+Open `http://localhost:3000`, log in as `admin`, and open **Kubernetes / Compute Resources / Namespace (Pods)** for `dataspoon`.
+
 **Clean up:** `kind delete cluster --name dataspoon`
 
 ---
@@ -204,7 +247,7 @@ kubectl exec -n dataspoon postgres-0 -- psql -U dataspoon -c \
 ```
 dataspoon/
 ├── menu/              # menu-api: serves the menu
-├── orders/            # orders-api: validates, saves and queues orders
+├── orders/            # orders-api: validates, saves and queues orders (pooled DB connections)
 ├── stats/             # stats-worker: turns queued notes into daily stats
 ├── simulator/         # fake customers with planted patterns (backfill, live and rush modes)
 ├── loadtest/          # the dinner-rush Kubernetes Job (kept out of k8s/ on purpose)
@@ -224,7 +267,8 @@ dataspoon/
   - [x] Advisory locks so stats workers can run in parallel (verified with two workers sharing the queue)
   - [x] Resource requests and limits, metrics-server, HPA (CPU) for the API and KEDA (queue depth) for workers
   - [x] Load test: 51,587 orders in 3 minutes, 0 errors, API scaled 2 → 6 pods, stats exact
-- [ ] **Next:** connection pooling for the API, and a live dashboard (visualizer) for the rush
+- [x] **Monitoring and tuning:** Prometheus + Grafana; found Postgres connection overhead as the bottleneck; connection pooling raised throughput ~4x (50,117 → 202,573 orders in 3 minutes, 0 errors)
+- [ ] **Next:** a custom DataSpoon dashboard (queue length and order-rate metrics), and incremental stats instead of full-day recounts
 - [ ] **Step 6:** Terraform + LocalStack: S3 bucket for nightly reports
 - [ ] **Step 7:** Nightly AI analyst: Kubernetes CronJob + local LLM (Ollama), reports to S3
 - [ ] **Step 8:** CI/CD with GitHub Actions: build, test, image and secret scanning, deploy
@@ -236,4 +280,5 @@ dataspoon/
 
 - No credentials are stored in the repository. The database password is generated at deploy time into a Kubernetes Secret.
 - Only the APIs are reachable from outside the cluster, and only on localhost. Postgres, Redis and the worker stay internal.
+- Grafana gets a random admin password at install time, stored only in a Kubernetes Secret, and is reached through a localhost-only port-forward.
 - Planned hardening is listed in the roadmap.
