@@ -7,6 +7,7 @@ from datetime import datetime
 import httpx
 import psycopg
 import redis
+from psycopg_pool import ConnectionPool
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
@@ -16,16 +17,18 @@ DB = dict(
     user=os.environ["DB_USER"],
     password=os.environ["DB_PASSWORD"],
 )
+POOL = ConnectionPool(kwargs=DB, min_size=2, max_size=10, open=True)
 MENU_URL = os.environ.get("MENU_URL", "http://menu-api/menu")
 QUEUE = "orders:new"
 REDIS = redis.Redis(host=os.environ.get("REDIS_HOST", "redis"), port=6379)
 
 _menu_cache = {"ids": set(), "fetched": 0.0}
 
-
 def connect():
-    return psycopg.connect(**DB)
+    return POOL.connection()
 
+#def connect():
+#    return psycopg.connect(**DB)
 
 def setup_db():
     for _ in range(30):

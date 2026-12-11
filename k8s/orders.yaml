@@ -12,7 +12,7 @@ spec:
     spec:
       containers:
         - name: orders-api
-          image: dataspoon-orders:v3
+          image: dataspoon-orders:v4
           ports: [{ containerPort: 8000 }]
           env:
             - { name: DB_HOST, value: postgres }
