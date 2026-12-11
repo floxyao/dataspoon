@@ -135,9 +135,11 @@ The fix was **connection pooling** in `orders-api` (v4). To compare fairly, each
 | Postgres CPU near the peak | ~1.2–1.3 cores | ~1.2 cores |
 | Peak database connections | churning, opened and closed per order | **67**, capped by the pools |
 | Stats workers (KEDA) | 1 → 2 | 1 → **5** (maximum) |
+| Stats accuracy after the v4 rush | | items ordered today **244,032** = items counted in stats **244,032** |
 
 **What it showed:**
 - **About 4x the throughput at the same database CPU.** The rush is closed-loop: each customer sends the next order as soon as the last is answered. So making orders cheaper didn't lower Postgres's CPU line; it let 4x more orders through at the same level. Measured per order, Postgres now does about **75% less work**.
+- **Still exact at 4x the load.** With five workers recounting the same day concurrently, the stats matched the orders to the item (244,032 = 244,032).
 - **The bottleneck moved.** With connection overhead gone, KEDA scaled the stats workers to their maximum, and full-day recounts are now the main load on Postgres. The next step there is incremental stats instead of recounting the whole day.
 - **Measure before fixing.** The first guess (API CPU) was wrong; per-pod metrics in Grafana pointed at the database.
 
